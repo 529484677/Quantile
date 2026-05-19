@@ -1,0 +1,591 @@
+
+
+remove(list = ls())
+timestart = Sys.time()
+library(quantreg)
+library(maxLik)
+library(np)
+library(nleqslv)
+library(bootstrap)
+library(foreach)
+library(doParallel)
+library(here)
+source(here("Shared Functions", "SIR.R"))
+closeAllConnections()
+Method = 'Gld Method'
+ 
+
+#==================================================#
+####             Parameter settings             ####
+#==================================================#
+
+set.seed(1)
+
+repetition = 500  # repetition times
+n = 400  # sample size
+B = 200  # bootstrap times
+
+
+u1 = -1  # adjust the cure rate and censoring rate
+u2 = 1  # adjust the cure rate  and censoring rate
+c0 = 0  # adjust the censoring rate  -3
+L = 20 # adjust the censoring rate  20
+
+cmin = 1  # the coeff of bandwidth
+cmax = 5  # the coeff of bandwidth
+
+# true parameters
+beta0 = c(1,1,-1)
+gamma0 = c(1,-1,1)
+
+p1 = length(beta0)  # dim of beta
+p2 = length(gamma0)  # dim of gamma
+
+Large = 1e4
+
+tau = 0.25  # quantile level
+
+
+#==================================================#
+####               Sub functions                 ####
+#==================================================#
+
+GetSummary = function(){
+  
+  beta.True <- as.numeric(beta0)
+  gamma.True <- as.numeric(gamma0)
+  n.gamma = length(gamma.True)
+  n.beta = length(beta.True)
+  
+  beta.est = matrix(0, nrow = repetition, ncol = p1)
+  gamma.est = matrix(0, nrow = repetition, ncol = p2)
+  beta.StdErr = matrix(0, nrow = repetition, ncol = p1)
+  gamma.StdErr = matrix(0, nrow = repetition, ncol = p2)
+  beta.percentile = array(0,dim = c(p1,2,repetition))
+  gamma.percentile = array(0,dim = c(p2,2,repetition))
+  cens.rate = NULL
+  cure.rate = NULL
+  
+  for(i in 1:repetition){
+    beta.est[i,] = MyRsult[[i]]$beta.est
+    gamma.est[i,] = MyRsult[[i]]$gamma.est
+    beta.StdErr[i,] = MyRsult[[i]]$beta.StdErr
+    gamma.StdErr[i,] = MyRsult[[i]]$gamma.StdErr
+    beta.percentile[,,i] = MyRsult[[i]]$beta.percentile
+    gamma.percentile[,,i] = MyRsult[[i]]$gamma.percentile
+    cens.rate[i] = MyRsult[[i]]$cens.rate
+    cure.rate[i] = MyRsult[[i]]$cure.rate
+  }
+  beta.est.avrge = apply(beta.est, 2, mean)
+  gamma.est.avrge <<- apply(gamma.est, 2, mean)
+  beta.StdErr.avrge = apply(beta.StdErr, 2, mean)
+  gamma.StdErr.avrge = apply(gamma.StdErr, 2, mean)
+  beta.SD = apply(beta.est, 2, sd)
+  gamma.SD = apply(gamma.est, 2, sd)
+  cens.Rate <<- round(mean(cens.rate), digits = 3)
+  cure.Rate <<- round(mean(cure.rate), digits = 3)
+  
+  beta.MSE = apply((beta.est - matrix(rep(beta.True, repetition), repetition, n.beta, byrow = T))^2, 2, mean)
+  gamma.MSE = apply((gamma.est - matrix(rep(gamma.True, repetition), repetition, n.gamma, byrow = T))^2, 2, mean)
+  
+  # the average length of Confidence Interval
+  NorAppr.CI = 2*qnorm(0.975,0,1)*c(gamma.StdErr.avrge, beta.StdErr.avrge)
+  Perctl.CI = c(apply(gamma.percentile[,2,] - gamma.percentile[,1,], 1, mean), apply(beta.percentile[,2,] - beta.percentile[,1,], 1, mean))
+  
+  # CP based on the etsimated purterbation bootstrap errors using the normal approximation
+  Mbeta.True = matrix(beta.True, nrow = repetition, n = length(beta.True),byrow = TRUE)
+  Mgamma.True = matrix(gamma.True, nrow = repetition, n = length(gamma.True),byrow = TRUE)
+  beta.CP1 = apply(((beta.est-qnorm(0.975,0,1)*beta.StdErr)<= Mbeta.True) & (Mbeta.True<=(beta.est+qnorm(0.975,0,1)*beta.StdErr)), 2, mean)
+  gamma.CP1 = apply(((gamma.est-qnorm(0.975,0,1)*gamma.StdErr)<= Mgamma.True) & (Mgamma.True<=(gamma.est+qnorm(0.975,0,1)*gamma.StdErr)), 2, mean)
+  
+  
+  options(digits=3)  # decimal point
+  summry.beta <- rbind( beta.est.avrge - beta.True
+                        , beta.SD, beta.StdErr.avrge
+                        , beta.CP1
+                        , beta.MSE
+  )
+  summry.gamma <- rbind(gamma.est.avrge - gamma.True
+                        , gamma.SD, gamma.StdErr.avrge
+                        , gamma.CP1
+                        , gamma.MSE
+  )
+  summary.BetaGamma = cbind(summry.gamma, summry.beta)
+  col.name = c(
+    paste('gamma', 0:(n.gamma-1),sep = ''),
+    paste('beta', 0:(n.beta-1),sep = '')
+  )
+  row.name <- c("Bias", "SD", "SE", "CP",'MSE')
+  dimnames(summary.BetaGamma) <- list(row.name, col.name)
+  
+  timeend<-Sys.time()
+  runningtime<-timeend-timestart
+  Time = runningtime
+  cat('---------------------------------------------------------', '\n',
+      Method, '\n',
+      'Run Time               :', runningtime, 'secs or minus', '\n',
+      'Sample size            :', n,   '\n',
+      'tau                    :', tau,  '\n',
+      'Right-censoring rate   :', cens.Rate, '\n',
+      'Cure rate              :', cure.Rate, '\n',
+      '---------------------------------------------------------', '\n'
+  )
+  a = print(t(summary.BetaGamma))
+  
+}
+
+
+Transform = function(x) {
+  ## change a array to a list
+  r.num = nrow(x)  
+  y = list()
+  for(r in 1:r.num){
+    y[[r]] = x[r,]
+  }
+  return(y)
+}
+
+logitf = function(u){
+  exp(u)/(1+exp(u))
+}
+
+Get.Data = function(){
+  
+  Get.random = function(){
+    Z0 = 1  # intercept
+    Z1 = runif(n, u1, u2)
+    # Z1 = rnorm(n,u0,1)
+    Z2 = rbinom(n, 1, 0.5)
+    Z = cbind(Z0,Z1,Z2)
+    W = Z
+    
+    # get eta
+    gamW = apply(matrix(rep(gamma0,n), nrow = n, byrow = TRUE)*W, 1, sum)  # gamma * W
+    peta = logitf(gamW)  # probability of eta = 1
+    eta = as.numeric(runif(n)<=peta)  # random number of eta
+    
+    # get T0, T
+    error = rnorm(n, 0, 1)
+    error.tau = error - qnorm(tau, 0, 1)  # stantard normal error with the tau quantile being 0
+    T0 = apply(matrix(rep(beta0,n), nrow = n, byrow = TRUE)*Z, 1, sum) + ( 1 + Z[,2]) *error.tau  # transformed failure time of failure subjects
+    TT = eta*T0 + (1-eta)*Large  # T, transformed failure time of the entire population
+    TT = eta*T0 + (1-eta)*Large  # T, transformed failure time of the entire population
+    
+    # get C
+    C.tilde = runif(n, 0, 2*L)*(Z[,2]<0.5) + (runif(n,0,2*L)+1)*(Z[,2]>=0.5)
+    C = pmin(C.tilde, L)
+    
+    # get Y, delta
+    Y = pmin(TT,C)
+    delta = as.numeric(TT<=C)
+    
+    # summarize all simulation data
+    data = data.frame(Y=Y, delta=delta, Z=Z)
+    data$eta = eta  # The true eta
+    data = data[order(data[,1]),]  # order by Y
+ 
+    
+    censor.rate = sum(delta==0)/n
+    cure.rate = sum(eta==0)/n  # eta=1 means uncured
+    
+    
+    return(list(data=data, censor.rate=censor.rate, cure.rate=cure.rate))
+  }
+  
+  data = vector('list', repetition)
+  censor.rate = NULL
+  cure.rate = NULL
+  for (i in 1:repetition) {
+    temp = Get.random()
+    data[[i]] = temp$data
+    censor.rate[i] = temp$censor.rate
+    cure.rate[i] = temp$cure.rate
+  }
+  
+  return(list(data=data, censor.rate=censor.rate, cure.rate=cure.rate))
+}
+
+KK = function(x,hn){
+  # kernel funcition
+  f = 1/(sqrt(2*pi)) * exp(-(x/hn)^2 / 2)  # Gaussian kernel
+  return(f)
+}
+
+KK2 = function(x,hn){
+  # the indicator function for a discrete covariate 
+  f = hn^( ifelse(x!=0, 1,0) )
+  return(f)
+}
+
+bandwidth = function(data){
+  ## compute bandwidth of Z.0 and Z.1
+  ## bandwith is needed to compute the NWwight B.nk(Z)
+  ## Z.0 is intercept and its bandwidth=1
+  #
+  # output: bandiwidth hn, dim is 2*1
+  # the bandwidth of Z.0
+  h0 = 1
+  
+  # the bandwidth f Z1
+  h1.0 = npcdistbw(formula=data[data$delta==0,]$Y ~ data[data$delta==0,]$Z.Z1,cxkertype="epanechnikov")$xbw  # for delta=0, compute bandwidth of Y and Z1
+  h1.1 = npcdistbw(formula=data[data$delta==1,]$Y ~ data[data$delta==1,]$Z.Z1,cxkertype="epanechnikov")$xbw  # for delta=1, compute bandwidth of Y and Z1   
+  h1 = max(min(mean(c(h1.0,h1.1)),cmax*n^{-1/7}),cmin*n^{-1/7})  # mean bandwidth of H0 and H1, and truncated in [n^-2/7,5*n^-2/7],  takes the min if the mean<min, takes the max if the mean>max 
+  
+  # the bandwidth f Z2
+  h2.0 = npcdistbw(formula=data[data$delta==0,]$Y ~ data[data$delta==0,]$Z.Z2,cxkertype="epanechnikov")$xbw  # for delta=0, compute bandwidth of Y and Z2
+  h2.1 = npcdistbw(formula=data[data$delta==1,]$Y ~ data[data$delta==1,]$Z.Z2,cxkertype="epanechnikov")$xbw  # for delta=1, compute bandwidth of Y and Z2   
+  h2 = max(min(mean(c(h2.0,h2.1)),cmax*n^{-1/7}),cmin*n^{-1/7})  # mean bandwidth of H0 and H1, and truncated in [n^-2/7,5*n^-2/7],  takes the min if the mean<min, takes the max if the mean>max 
+  
+  
+  hn = c(h0, h1, h2)
+  return(hn)
+}
+
+ 
+weight = function(xx1=data$Z.Z0, xx2=data$Z.Z1, h1=hn[1], h2=hn[2]){
+  ##  wreigt()=NWweight(), but this weight() code from Ingrid
+  ## compute the Nadaraya-Watson weight B.nk(Z), the j row is the j person, the k col is the B.nk(Z)
+  # since x=(x1,x2), frist, for x1, compute k(u.k) = 3/4*(1-u^2)*I(|u.k|<=1) and u=(x.k-x)/hn
+  n = length(xx1)
+  xx1 = matrix(xx1,n,n,byrow=TRUE)  # dim is n*k,k=1,...,n : the k column denotes X.k - n persons's X, the j row denotes the j person,j=1,...n
+  z1 = (xx1-t(xx1))/h1  # x.k - x, the j row is the j person, the k col is the x.k - x
+  z1 = replace(z1,abs(z1)>1,-1)  # to create I(|u|>1)=0
+  w1 = 3/4*(1-z1^2)  # k(u.k)=3/4*(1-u.k^2), u.k=(x.k-x)/hn
+  # since x(x1,x2), sencond, for x2, compute k(u.k) = 3/4*(1-u.k^2)*I(|u.k|<=1) and u=(x.k-x)/hn
+  xx2 = matrix(xx2,n,n,byrow=TRUE)
+  z2 = (xx2-t(xx2))/h2
+  z2 = replace(z2,abs(z2)>1,-1)
+  w2 = 3/4*(1-z2^2)
+  w = w1*w2  # the x1's k(u) * the x2's k(u)
+  sumw = apply(w,1,sum)  #  sum_i k(u) and  u=(x.i-x)/hn, for i,i=1,...n, dim is n*1
+  w = w/matrix(sumw,n,n,byrow=FALSE)  # B.nk(Z)=k(u.k)/sum_i k(u.i), dim is n*i, i=1,...,n, the j row is the j person, the k row is the B.nk(Z)
+  return(w)  
+}
+
+NWweight = function(Z,hn,lam=rep(1,n)){
+  ## # calculate the Nadaraya-Watson weights
+  #
+  # hn: bandwitdth of Z.0 and Z.1, dim is 2*1, Z.0 is intercept and its bandwith=1
+  # lam: the disturb value from bootstrap (to compute standar err), if do not computer SE, set lam = rep(1,n)
+  # dim of Z is n*p1
+  # out put: n*k,k=1,...,n,  namely n*n
+  MZ=array(apply(Z,2,function(x) rep(x,n)),dim=c(n,n,p1))  # each fixed p1(Z is two dims, p1=2), dim is n*n in which each column denotes a person
+  
+  tMZ=aperm(MZ,c(2,1,3))   # each fixed p1(Z is two dims, p1=2), dim is n*n in which each row denotes a person
+  dMZ=MZ-tMZ # each fixed p1(Z is two dims, p1=2), dim is n*n, the i row is the i person, the k column detnotes a person's Z minus the k person's Z, namely Z-Z.k 
+  
+  Kp=array(NA,dim=c(n,n,p1))
+  for(i in 1:p1){
+    ## Kp[,,i] denotes for fixed Z.i, in the the n*n matrix, the k column denotes a person's Z minus the k person's Z
+    # Kp[,,i]=KK(dMZ[,,i],hn[i])  # here, i deonts Z.i, i=1,2,...,p1'dim
+    if(sum(dMZ[,,i]==1|dMZ[,,i]==-1|dMZ[,,i]==0)==(n*n) & any(dMZ[,,i]!=0)){
+      Kp[,,i]=KK2(dMZ[,,i],hn[i]) # if Z is a binay covariate, use the Indicator function
+    }
+    else{
+      Kp[,,i]=KK(dMZ[,,i],hn[i]) # if Z is a continous covariate, use a kernel function
+    }
+
+  }
+  
+  Lam=matrix(lam,nrow=n,ncol=n,byrow=T)  
+  prodKp=apply(Kp,c(1,2),prod)  # K(x) = K(x1) * K(X2), since Z is two dims. K(x) is n*n dim.
+  lamKp=prodKp*Lam  # each Z.k, times a disturbe value !!!
+  B_nk=lamKp/matrix(apply(lamKp,1,sum),nrow=n,ncol=n,byrow=F)  # dim is n*n, the i row is the i person, the k column denbote Z-Z.k, namley a person's Z minus the k person's Z 
+  return(B_nk)  
+}
+
+P.T = function(data, w){
+  ## compute P(T=inifint|x.j) = product_i {1 - b.ni(x)/sum_k B.nk(x)I(Y.k>=t)}^{I(delta.i=1)}, at t=infinit=Y.n, x=x.j, j=1,...,n
+  ## namely S.T(t|x) at t>=Y.(n)
+  #
+  # data:
+  # w: NWeight = B.nk(x), dim is n*k, k =1,...,n
+  # output: P(T=inifint|x.j), dim is j*1 , j=1,...,n
+  
+  m = nrow(w)  # m rows
+  n = ncol(w)  # n cols
+  k = cbind(rep(0,m), w[,1:(n-1)])  # add 0 at first col and delete the last col of B.nk(x)
+  cumsum.k = t(apply(k, 1, cumsum))  # sum_i B.ni(x)*I(Y.(i)<=t), the 1 col is t=Y.(0)=0, the 2 col is t=Y.(1), ...., the n col is t=Y.(n-1) 
+  cum.w = 1 - cumsum.k  # denominator: H([t,infinit)|x]) = sum_i B.ni(x)*I(Y.(i)>=t), the  1 col is t=Y.(1), the 2 col is t=Y.(2), ...., the n col is t=Y.(n) 
+  # numerator: w = B.ni(x)
+  w = replace(w, cum.w==0, 0)  # if the denominator is 0, then the numerator is 0
+  cum.w = replace(cum.w, cum.w==0, 1)  # if the denominator is 0, then the denominator is 1
+  q = 1 - w/cum.w  # 1 - B.ni(x)/ sum_k B.nk(x)*I(Y.(k)>=t), the j row is the j person, the 1 col is t=Y.(1), the i col is t=Y.(i), ...., the n col is t=Y.(n), dim is n*i 
+  delta = matrix(data$delta, nrow = m, ncol = n, byrow = TRUE)
+  q = replace(q, delta==0, 1)   # if delta=0, then q = 1 - B.ni(x)/ sum_k B.nk(x)*I(Y.(k)>=t) is q=1
+  q = t(apply(q, 1, prod))  # P(T=infinit|x.j) = S(Y.(n)|x.j) = product_i {1 - B.ni(x)/ sum_k B.nk(x)*I(Y.(k)>=t)} at x=x.j, dim is n*1, the j row is the j person at S(Y.(n)|x.j)
+  
+  
+  return(as.numeric(q))
+}
+
+F.C = function(data, w){
+  ## compute F.C([t,inifint|x) = product_i {1 - b.ni(x)/sum_k B.nk(x)I(Y.k>=Y.i)}^{I(Y.i<=t and delta.i=0)}, at t=Y.i x=x.j, i=1,...,n, j = 1,...,n
+  #
+  # data:
+  # w: NWeight = B.nk(x), dim is n*k, k =1,...,n
+  # output:  F.C([Y.i,inifint|x.j), dim is n*n, the j row is the j person, the i col is F.C([Y.i,inifint|x.j)
+  
+  m = nrow(w)  # m rows
+  n = ncol(w)  # n cols
+  k = cbind(rep(0,m), w[,1:(n-1)])  # add 0 at first col and delete the last col of B.nk(x)
+  cumsum.k = t(apply(k, 1, cumsum))  # sum_i B.ni(x)*I(Y.(i)<=t), the 1 col is t=Y.(0)=0, the 2 col is t=Y.(1), ...., the n col is t=Y.(n-1) 
+  cum.w = 1 - cumsum.k  # denominator: H([t,infinit)|x]) = sum_i B.ni(x)*I(Y.(i)>=t), the  1 col is t=Y.(1), the 2 col is t=Y.(2), ...., the n col is t=Y.(n) 
+  # numerator: w = B.ni(x)
+  w = replace(w, cum.w==0, 0)  # if the denominator is 0, then the numerator is 0
+  cum.w  = replace(cum.w, cum.w==0, 1)  # if the denominator is 0, then the denominator is 1
+  q = 1 - w/cum.w   # 1 - B.ni(x)/ sum_k B.nk(x)*I(Y.(k)>=t), the j row is the j person, the 1 col is t=Y.(1), the i col is t=Y.(i), ...., the n col is t=Y.(n), dim is n*i
+  delta = matrix(data$delta, nrow = m, ncol = n, byrow = TRUE)
+  q = replace(q, delta==1, 1)  # if delta=1, then q = 1 - B.ni(x)/ sum_k B.nk(x)*I(Y.(k)>=t) is q=1
+  q = t(apply(q, 1, cumprod))  # F.c([t,infinit)|x) = product_i {1 - B.ni(x)/ sum_k B.nk(x)*I(Y.(k)>=t)}^{I(Y.i<=t and delta.i=0)}, dim is n*i, the j row is the j person, the i col is F.c([t,infinit)|x) at t=Y.(i)   
+  
+  
+  return(q)
+}
+
+F.T0 = function(data, w, PP.T, FF.C){
+  ## compute F.T0((t,infinit)|x) = S.T0(t|x) = product_i {1 - H1(ds|x)/(H([Y.i,infinit)|x)-P(T=infinit|x)*F.C([Yi,infinit)|x}^I(Y.i<=t,delta=1) 
+  ## and compute f.T0(t|x) = F.T0(dt|x) = S.T0(Y.(i-1)|x.i) - S.T0(Y.i|x.i), at dt=Y.i and x=x.i
+  #
+  # w: NWeight = B.nk(x), dim is n*k, k =1,...,n
+  # PP.T: P(T=infinit|x) = P(T=Y.n|x.j), j=1,...,n, dim is n*1
+  # F.C: F.C([t,infinit)|x) = F.C([Y.i,inifinit)|x.j), i=1,...,n, j=1,...,n, dim is j*i
+  #
+  # output: 
+  # F.T0((t,infinit)|x) = S.T0(Y.i|x.i), i=1,...,n , dim is i*1
+  # f.T0(t|x) = F.T0(dt|x) at dt=Y.i, x=x.i, d=1,...,n, dim is i*1
+  #
+  # Note: we can compute F.T0((t,infinit)|x) = S.T0(Y.i|x.j), the j row is the j person, the i col is F.T0((Y.i,inifint|x.j), dim is j*i
+  # ..... but we only output S.T0(Y.i|x.i)
+  
+  # S.T0(Y.i|x.j)  dim is j*i, j=1,...,n, i=1,...,n
+  m = nrow(w)
+  n = ncol(w)
+  k = cbind(rep(0,m), w[,1:(n-1)])  # add 0 at first col and delete the last col of B.nk(x)
+  cumsum.k = t(apply(k, 1, cumsum))  # sum_i B.ni(x)*I(Y.(i)<=t), the 1 col is t=Y.(0)=0, the 2 col is t=Y.(1), ...., the n col is t=Y.(n-1) 
+  cum.w = (1 - cumsum.k) - PP.T*FF.C  # H([t,infinit)|x)-P(T=infinit|x)*F.C([t,infinit)|x), the j roe is the j person, the k col is this value H-P()*F.c at t=Y.(k)   
+  cum.w = cum.w*(cum.w>w+0.00001) + (w+0.0001)*(cum.w<=w+0.00001)  # ??? if the dinominator<numerator, then dinominator<numerato, then 1 - dinominator/nummerator = 0, then S.T0(t|x)=0
+  q = 1 - w/cum.w  # q = 1 - H1(dt|x)/(H([t,infinit)|x)-P(T=infinit|x)*F.C([t,infinit)|x)), the j row is the j person, the i col is this value at t=Y.i 
+  delta = matrix(data$delta, nrow = m, ncol = n, byrow = TRUE)
+  q = replace(q, delta==0, 1)  # if delta=0, then q=1
+  q = t(apply(q, 1, cumprod))  # F.T0((t,infinit)|x) = S.T0(Y.i|x.j) = product_i {1 - H1(dt|x)/(H([t,infinit)|x)-P(T=infinit|x)*F.C([t,infinit)|x))}, the j row is the j person, the i col is  F.T0((t,infinit)|x) at t=Y.(i)  
+  
+  # S.T0(Y.i|x.i)  dim is i*1, i=1,...,n
+  S.T0 = diag(q) # F.T0((t,infinit)|x) = S.T0(Y.i|x.i)
+  
+  # f.T0(Y.i|x.i) dim is i*1, i=1,...,n
+  qq = cbind(rep(1,n),q)  ## F.T0((t,infinit)|x), and add the value S(0|x)=1, each row denotes each person, each column denotes S(Y.(i)|x)
+  qqq = c(t(qq))  # all n persons to be a vector
+  r = apply(cbind(rep(n,n),rank(data[,1])),1,min)  # 1,2,...n
+  s = seq(0,n-1,1)  
+  S.Yi1 = qqq[(n+1)*s+r]  # S.T0(Y.(i-1)|x.(i))
+  S.Yi = qqq[(n+1)*s+r+1]  # S.T0(Y.(i)|x.(i))
+  f.T0 = S.Yi1 - S.Yi  # f.T0(Y.i|x.i) = S.T0(Y.(i-1)|x.i) - S.T0(Y.i|x.i), i=1,...,n, dim is i*1
+  
+  
+  return(list(S.T0=S.T0, f.T0=f.T0))
+}
+
+F.T0.true = function(data){
+  ## compute F.T0((t,infinit)|x) = S.T0(t|x) = S.epsilon(t-x*beta)
+  ## and compute f.T0(t|x) = F.T0(dt|x) = f.epsilon(t-x*beta), at dt=Y.i and x=x.i
+  #
+  # output: 
+  # F.T0((t,infinit)|x) = S.T0(Y.i|x.i), i=1,...,n , dim is i*1
+  # f.T0(t|x) = F.T0(dt|x) at dt=Y.i, x=x.i, d=1,...,n, dim is i*1
+  #
+  # Note: we can compute F.T0((t,infinit)|x) = S.T0(Y.i|x.j), the j row is the j person, the i col is F.T0((Y.i,inifint|x.j), dim is j*i
+  # ..... but we only output S.T0(Y.i|x.i)
+  
+  
+  # S.T0(Y.i|x.i)  dim is i*1, i=1,...,n
+  mu = -qnorm(tau, 0, 1)
+  n.Z =  length(beta0)
+  Z = data[,3:(2+n.Z)]; Z = as.matrix(Z)
+  sigmaZ = 1 + Z[,2]
+  Y = as.numeric(data$Y)
+  Zbeta = as.numeric(Z%*%beta0)
+  t = (Y-Zbeta) / sigmaZ
+  S.T0 = 1 - pnorm(t, mu, 1)  # F.T0((t,infinit)|x) = S.T0(Y.i|x.i)
+ 
+  
+  # f.T0(Y.i|x.i) dim is i*1, i=1,...,n
+  f.T0 = dnorm(t, mu, 1) /  sigmaZ   # f.T0(Y.i|x.i) = S.T0(Y.(i-1)|x.i) - S.T0(Y.i|x.i), i=1,...,n, dim is i*1
+  
+  
+  return(list(S.T0=S.T0, f.T0=f.T0))
+}
+
+Get.gamma = function(data, FF.T0, ff.T0, lam=rep(1,n)){
+  ## compute the MLE of gamma
+  #
+  # FF.T0: F.T0((t,infinit)|x) = S.T0(Y.i|x.i), i=1,...,n, dim is i*1, 
+  # ff.T0: f.T0(t|x) = F.T0(dt|x) at dt=Y.i, x=x.i, d=1,...,n, dim is i*1
+  
+  
+  liklhd = function(param){
+    gamma = as.matrix(param)
+    W = as.matrix(data[,3:(2+p2)])  # the covariates
+    phi = as.numeric( exp(W%*%gamma) / (1 + exp(W%*%gamma)) )
+    f = data$delta * log(phi) + (1-data$delta) * log(1-phi + phi*FF.T0)
+    f = f * lam  # times the perturbed value of bootstrap method
+    f = sum(f)
+    return(f)
+  }
+  initial = glm(data$delta ~ data$Z.Z1 + data$Z.Z2, family = quasibinomial)$coefficients   # initail value of beta computed by losgistic regression   
+  result = maxLik(logLik = liklhd, start = initial, method = 'BFGS')
+  gamma.est = result$estimate
+  
+  return(gamma.est)
+}
+
+Get.eta = function(data, gamma, FF.T0){
+  ## compute eta
+  #
+  # gamma: the estimator of gamma, dim is p2*1
+  # FF.T0: F.T0((t,infinit)|x) = S.T0(Y.i|x.i), i=1,...,0, dim is i*1
+  # output: the estimator of eta, dim is n*1
+
+  eta = data$eta  # adopt the ture eta under the golden standard
+  return(eta)
+}
+
+Get.beta = function(data, S.T0, eta, lambda=rep(1,n)){
+  ## calculeta the beta by Qn(beta,eta,F.T0)
+  #
+  # S.T0: S.T0(Y.i|z.i), i=1,...,n, dim is n*1
+  # eta: dim is n*1
+  # lambda, the bootstrap diturbed value, dim is n*1
+  
+  F.T0 = 1 - S.T0  # F(Y.i|z.i) = 1 - S.T0(Y.i|z.i), where S.T0(Y.i|z.i)=F.T0((Y.i,infinit)|z.i)
+  
+  # weight w.i(F.T0)
+  wght = rep(1,n)
+  for (j in 1:n) {
+    if(data$delta[j]==0 && F.T0[j]<tau) { wght[j] = (tau-F.T0[j])/(1-F.T0[j]) }
+  }
+  data$wght = wght  # add wght to the first n data 
+  eta1 = eta  # the eta value for the first n data
+  lambda1 = lambda
+  
+  
+  # find censored data
+  data.censor = data[data$delta==0,]
+  data.censor$Y = Large
+  data.censor$wght = 1 - wght[which(data$delta==0)]
+  eta2 = eta[which(data$delta==0)]  # the eta values for censored data
+  lambda2 = lambda[which(data$delta==0)]  # the distuerbed values for censored data
+  
+  
+  data = rbind(data, data.censor)
+  eta = c(eta1, eta2)
+  lambda = c(lambda1, lambda2)
+  data$wght = data$wght * eta * lambda
+  
+  
+  # beta.est = rq(formula = data$Y~data[,4:(2+p1)], tau = tau, weights = data$wght)$coef
+  beta.est = rq(formula = data$Y~data[,4] + data[,5], tau = tau, weights = data$wght)$coef
+  
+  
+  return(beta.est)
+}
+
+unparallel = function(){
+  Transform2 = function(x) {
+    y = vector('list', repetition)
+    for (i in 1:repetition) {
+      y[[i]] = x[,i]
+    }
+    return(y)
+  }
+  MyRsult <<- sapply(1:repetition, Repeat)
+  MyRsult <<-Transform2(MyRsult)
+  MySummary = GetSummary()
+}
+
+
+#==================================================#
+####               main programs                  ####
+#==================================================#
+
+Data = Get.Data()  # the simulated data over 500 repetations 
+G.set = array(0, dim = c(repetition, B, n))  # perturbed value
+for (i in 1:repetition) { G.set[i,,] = matrix(data = rexp(B*n, 1), nrow = B, ncol = n) }
+Repeat = function(r){
+  set.seed(1)
+  data = Data$data[[r]]  # the data of r-th repetation
+  cens.rate = Data$censor.rate[r]
+  cure.rate = Data$cure.rate[r]
+  hn = bandwidth(data)
+  wght = NWweight(data[,3:(2+p1)], hn)  # the NWwight=B.nk(Z), dim is j*k, j=1,...n (persons), k=1,...,n 
+  P.T_inf = P.T(data, wght)  # P(T=infinit|z.j), j=1,...,n
+  F.C_YiZj = F.C(data, wght)  # F.C([t,inifint|z) at t=Y.i z=z.j
+  S.T0 = F.T0.true(data)$S.T0  # Gld method
+  f.T0 = F.T0.true(data)$f.T0  # Gld method
+  
+  
+  gamma.est = Get.gamma(data, S.T0, f.T0)
+  eta.est = Get.eta(data, gamma.est, S.T0)  # Gld method
+  beta.est = Get.beta(data, S.T0, eta.est)
+  
+
+  data.original = data
+  SE.bootstrap = function(b){
+    ## compute bootstrap estimates gamma.est and beta.est
+    set.seed(b+1000)
+    index = sample(1:n, n, replace = TRUE)
+    data = data.original[index,]
+    data = data[order(data[,1]),]  # order by Y
+    wght = NWweight(data[,3:(2+p1)], hn)  # the NWwight=B.nk(Z), dim is j*k, j=1,...n (persons), k=1,...,n 
+    P.T_inf = P.T(data, wght)  # P(T=infinit|z.j), j=1,...,n
+    F.C_YiZj = F.C(data, wght)  # F.C([t,inifint|z) at t=Y.i z=z.j
+    S.T0 = F.T0(data, wght, P.T_inf, F.C_YiZj)$S.T0  # F.T0([t,infinit)|z)=S.T0(t|Z) at t=Y.i, z=z.i, i=1,...,n
+    f.T0 = F.T0(data, wght, P.T_inf, F.C_YiZj)$f.T0  # f.T0(t|z) = F.T0(dt|z) = S.T0(Y.(i-1)|z.i) - S.T0(Y.i|z.i), at dt=Y.i and z=z.i
+    gamma.est = Get.gamma(data, S.T0, f.T0)
+    eta.est = Get.eta(data, gamma.est, S.T0)
+    beta.est = Get.beta(data, S.T0, eta.est)
+    gammabeta.est = c(gamma.est, beta.est)
+    return(gammabeta.est)
+  }
+  bootstrap.est = sapply(1:B, SE.bootstrap)
+  gamma.StdErr = apply(bootstrap.est[1:p1,], 1, sd)
+  beta.StdErr = apply(bootstrap.est[(p1+1):(p1+p2),], 1, sd)
+  gamma.percentile = matrix(0, nrow = p1, ncol = 2)  # the i row is gamma.i, the 1 col is the 2.5% quantile, the 2 col is 97.5% quantile
+  beta.percentile = matrix(0, nrow = p2, ncol = 2)
+  for (i in 1:p2) { gamma.percentile[i,] =  quantile(bootstrap.est[i,], probs = c(0.025,0.975)) }
+  for (i in (p2+1):(p2+p1)) { beta.percentile[i-p2,] =  quantile(bootstrap.est[i,], probs = c(0.025,0.975)) }
+  rownames(gamma.percentile) = c('gamma0', 'gamma1', 'gamma2'); colnames(gamma.percentile) = c('2.5%', '97.5%')
+  rownames(beta.percentile) = c('beta0', 'beta1', 'beta2'); colnames(beta.percentile) = c('2.5%', '97.5%')
+  
+  
+  return(list(beta.est=beta.est, gamma.est=gamma.est,
+              gamma.StdErr = gamma.StdErr, beta.StdErr = beta.StdErr,
+              gamma.percentile = gamma.percentile, beta.percentile = beta.percentile,
+              cens.rate=cens.rate, cure.rate=cure.rate)
+         )
+}
+
+
+# parallel
+no_cores <- detectCores(logical = FALSE) - 2 # the number of core
+if(no_cores>=100){ no_cores = 100 } # the number of core 
+cl<-makeCluster(no_cores)  # 
+registerDoParallel(cl)  # register parallel
+
+
+packagelist = c('maxLik', 'np', 'quantreg', 'nleqslv', 'bootstrap')
+MyRsult = foreach(r = 1:repetition, .combine = rbind, .multicombine = TRUE, .packages = packagelist)  %dopar%  Repeat(r)
+MyRsult = Transform(MyRsult)  
+MySummary = GetSummary()
+stopImplicitCluster()  # end parallel
+
+filename = paste(Method,' at tau ',tau, '.csv',sep = '')  # file name of the result
+subfolder <- here("Table S20")  #  create a subfolder to save the result
+file_path <- here(subfolder, filename)  # file path
+write.csv(MySummary, file = file_path)  # save the result
+#======================  end =========================
+
+
+
+
+
